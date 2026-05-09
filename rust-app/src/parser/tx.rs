@@ -345,6 +345,8 @@ pub enum CommandResult {
     FundsWithdrawalSplit(TotalCoinAmount),
     /// SIP-58: result of balance::redeem_funds
     BalanceRedeemFunds(TotalCoinAmount),
+    /// SIP-58: result of coin::redeem_funds (a Coin<T>, suitable for TransferObjects)
+    CoinRedeemFunds(TotalCoinAmount),
 }
 
 impl HasOutput<CommandSchema> for DefaultInterp {
@@ -998,6 +1000,60 @@ async fn handle_move_call<OD: HasObjectData>(
                     .await
                 }
             }
+        } else if core::str::from_utf8(module.as_slice()) == Ok("coin")
+            && core::str::from_utf8(function.as_slice()) == Ok("redeem_funds")
+        {
+            info!("MoveCall 0x2::coin::redeem_funds");
+            // SIP-58: `0x2::coin::redeem_funds<T>(Withdrawal<Balance<T>>) -> Coin<T>`.
+            // Two valid PTB shapes feed this MoveCall:
+            //   - `Argument::Input(ix)` where the input is a `FundsWithdrawal` call-arg.
+            //     The mysten SDK's `coinWithBalance({ balance })` helper produces this
+            //     shape (no explicit `withdrawal_split` step).
+            //   - `Argument::Result(ix)` where the prior result is `FundsWithdrawalSplit`
+            //     (parallel to `balance::redeem_funds`).
+            // The output `Coin<T>` is consumed by a subsequent `TransferObjects`; the
+            // amount/coin_type pair is forwarded via `CommandResult::CoinRedeemFunds`.
+            match args.first() {
+                Some(Argument::Input(ix)) => match inputs.get(ix) {
+                    Some(InputValue::FundsWithdrawal(coin_type, amt)) => {
+                        let total = TotalCoinAmount {
+                            total_amount: *amt,
+                            coin_type: *coin_type,
+                            includes_gas_coin: false,
+                        };
+                        return Right(CommandResult::CoinRedeemFunds(total));
+                    }
+                    _ => {
+                        reject_on(
+                            core::file!(),
+                            core::line!(),
+                            SyscallError::NotSupported as u16,
+                        )
+                        .await
+                    }
+                },
+                Some(Argument::Result(ix)) => match command_results.get(ix) {
+                    Some(CommandResult::FundsWithdrawalSplit(t)) => {
+                        return Right(CommandResult::CoinRedeemFunds(*t));
+                    }
+                    _ => {
+                        reject_on(
+                            core::file!(),
+                            core::line!(),
+                            SyscallError::NotSupported as u16,
+                        )
+                        .await
+                    }
+                },
+                _ => {
+                    reject_on(
+                        core::file!(),
+                        core::line!(),
+                        SyscallError::NotSupported as u16,
+                    )
+                    .await
+                }
+            }
         } else if core::str::from_utf8(module.as_slice()) == Ok("balance")
             && core::str::from_utf8(function.as_slice()) == Ok("send_funds")
         {
@@ -1541,6 +1597,15 @@ async fn get_coin_arg_amount<OD: HasObjectData>(
                     .await
                 }
             }
+            // SIP-58: `coin::redeem_funds` returns a single `Coin<T>`. The mysten SDK's
+            // `coinWithBalance` lowering references it via `NestedResult(idx, 0)` rather
+            // than `Result(idx)`, so accept coin_ix == 0 here.
+            Some(CommandResult::CoinRedeemFunds(t)) if *coin_ix == 0 => {
+                CommandArgumentAmount::Coin {
+                    coin_type: t.coin_type,
+                    amount: t.total_amount,
+                }
+            }
             _ => {
                 reject_on(
                     core::file!(),
@@ -1569,6 +1634,11 @@ async fn get_coin_arg_amount<OD: HasObjectData>(
             Some(CommandResult::MergedCoin((coin_type, amount))) => CommandArgumentAmount::Coin {
                 coin_type: *coin_type,
                 amount: *amount,
+            },
+            // SIP-58: a `Coin<T>` produced by `coin::redeem_funds`, ready for transfer.
+            Some(CommandResult::CoinRedeemFunds(t)) => CommandArgumentAmount::Coin {
+                coin_type: t.coin_type,
+                amount: t.total_amount,
             },
             _ => {
                 reject_on(
